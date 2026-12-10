@@ -82,6 +82,9 @@ final class Client {
     private var fd: Int32 = -1
     private var buffer = Data()
     private var expectedLength: Int?
+    // One buffer for the life of the client: a fresh 64 KB array per read was
+    // churn the loop cannot afford at sixteen polls a second.
+    private var readBuffer = [UInt8](repeating: 0, count: 65_536)
 
     init() {
         socketPath = ProcessInfo.processInfo.environment["DYNAMICLAKE_JSON_SOCKET"] ?? "/tmp/dynamiclake-json-\(getuid()).sock"
@@ -137,10 +140,10 @@ final class Client {
 
     func readAvailable() throws -> [[String: Any]] {
         guard fd >= 0 else { return [] }
-        var bytes = [UInt8](repeating: 0, count: 65_536)
+        let capacity = readBuffer.count
         while true {
-            let n = Darwin.recv(fd, &bytes, bytes.count, 0)
-            if n > 0 { buffer.append(bytes, count: n); continue }
+            let n = Darwin.recv(fd, &readBuffer, capacity, 0)
+            if n > 0 { buffer.append(readBuffer, count: n); continue }
             if n == 0 { throw POSIXError(.ECONNRESET) }
             if errno == EAGAIN || errno == EWOULDBLOCK { break }
             if errno == EINTR { continue }
@@ -181,11 +184,13 @@ func run(_ arguments: [String], timeout: TimeInterval = 2) -> String {
     let outputLock = NSLock()
     readerFinished.enter()
     DispatchQueue.global(qos: .utility).async {
-        let data = reader.readDataToEndOfFile()
-        outputLock.lock()
-        capturedOutput = data
-        outputLock.unlock()
-        readerFinished.leave()
+        autoreleasepool {
+            let data = reader.readDataToEndOfFile()
+            outputLock.lock()
+            capturedOutput = data
+            outputLock.unlock()
+            readerFinished.leave()
+        }
     }
     do {
         try process.run()
@@ -198,7 +203,11 @@ func run(_ arguments: [String], timeout: TimeInterval = 2) -> String {
     try? writer.close()
     let deadline = Date().addingTimeInterval(timeout)
     while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-    if process.isRunning { process.terminate(); process.waitUntilExit() }
+    if process.isRunning { process.terminate() }
+    // Always reap, even when the child exited on its own: Foundation keeps the
+    // task (and its 64 KB of bookkeeping) until waitUntilExit() runs. Two
+    // commands a second left the plugin at 3.2 GB after two weeks.
+    process.waitUntilExit()
     readerFinished.wait()
     try? reader.close()
     outputLock.lock()
@@ -1034,7 +1043,7 @@ func main() -> Int32 {
                 startSaving()
                 // The Accessibility press takes a few hundred milliseconds;
                 // run it off the loop so the spinner keeps turning meanwhile.
-                DispatchQueue.global(qos: .userInitiated).async { stopResult.set(stopRecording()) }
+                DispatchQueue.global(qos: .userInitiated).async { autoreleasepool { stopResult.set(stopRecording()) } }
                 return
             }
             guard phase == .preview, let info = preview else { return }
@@ -1113,11 +1122,17 @@ func main() -> Int32 {
         }
     }
 
-    while true {
+    var hostGone = false
+
+    // The loop body allocates Foundation objects (paths, dates, file attributes,
+    // process output) on every tick. A command-line tool has no run loop to drain
+    // the main thread's autorelease pool, so without this wrapper it grew for as
+    // long as the plugin ran: 3.2 GB after two weeks.
+    func tick() {
         do {
             while !pendingMessages.isEmpty { handle(pendingMessages.removeFirst()) }
             for message in try client.readAvailable() { handle(message) }
-        } catch { log("host closed the socket"); return 0 }
+        } catch { log("host closed the socket"); hostGone = true; return }
 
         if let result = stopResult.take() {
             log("stop result: \(result)")
@@ -1224,7 +1239,7 @@ func main() -> Int32 {
                         let path = candidate
                         let since = startedAt
                         log("preview building for \(candidate)")
-                        DispatchQueue.global(qos: .userInitiated).async { previewBox.set(makePreviewInfo(path: path, since: since)) }
+                        DispatchQueue.global(qos: .userInitiated).async { autoreleasepool { previewBox.set(makePreviewInfo(path: path, since: since)) } }
                     }
                 } else if waited >= 15 {
                     log("no recording file found after stop")
@@ -1271,6 +1286,11 @@ func main() -> Int32 {
         // poll interval before it is tried again.
         Thread.sleep(forTimeInterval: (saving || revealPending || previewRetryAt != nil) ? 0.008 : pollInterval)
     }
+
+    while !hostGone {
+        autoreleasepool { tick() }
+    }
+    return 0
 }
 
 exit(main())
